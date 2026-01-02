@@ -168,44 +168,46 @@ class PoseVideoProcessor:
         self.min_detection_confidence = min_detection_confidence
         self.min_tracking_confidence = min_tracking_confidence
 
-    def process(
+    def get_video_info(self, video_path: str) -> dict:
+        """Get video metadata."""
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            raise ValueError(f"Could not open video: {video_path}")
+
+        info = {
+            "fps": int(cap.get(cv2.CAP_PROP_FPS)),
+            "width": int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+            "height": int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+            "total_frames": int(cap.get(cv2.CAP_PROP_FRAME_COUNT)),
+        }
+        cap.release()
+        return info
+
+    def collect_data(
         self,
         video_path: str,
-        output_path: Optional[str] = None
-    ) -> tuple[list[FrameData], str]:
+        quiet: bool = False
+    ) -> list[FrameData]:
         """
-        Process a video and overlay pose estimation visualization.
+        Collect pose data from video without writing output.
+
+        Faster than process() when you only need the frame data
+        (e.g., for lift detection before trimming).
 
         Args:
             video_path: Path to input video file
-            output_path: Path for output video (default: <input>_analyzed.mp4)
+            quiet: If True, suppress progress output
 
         Returns:
-            Tuple of (frame_data_list, output_path)
-
-        Raises:
-            ValueError: If video cannot be opened
+            List of FrameData
         """
         mp_pose = mp.solutions.pose
-        mp_draw = mp.solutions.drawing_utils
-        mp_styles = mp.solutions.drawing_styles
 
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
             raise ValueError(f"Could not open video: {video_path}")
 
-        fps = int(cap.get(cv2.CAP_PROP_FPS))
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
-        if output_path is None:
-            p = Path(video_path)
-            output_path = str(p.parent / f"{p.stem}_analyzed{p.suffix}")
-
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        out = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
-
         frame_data_list: list[FrameData] = []
         frame_count = 0
         prev_hip_y: Optional[float] = None
@@ -251,6 +253,116 @@ class PoseVideoProcessor:
                         shoulder_velocity=shoulder_velocity
                     ))
 
+                if not quiet and frame_count % PROGRESS_INTERVAL == 0:
+                    print(f"Scanning {frame_count}/{total_frames} frames")
+
+        cap.release()
+        return frame_data_list
+
+    def process(
+        self,
+        video_path: str,
+        output_path: Optional[str] = None,
+        frame_bounds: Optional[tuple[int, int]] = None
+    ) -> tuple[list[FrameData], str]:
+        """
+        Process a video and overlay pose estimation visualization.
+
+        Args:
+            video_path: Path to input video file
+            output_path: Path for output video (default: <input>_analyzed.mp4)
+            frame_bounds: Optional (start, end) frame numbers to process.
+                          If provided, only frames in this range are written.
+
+        Returns:
+            Tuple of (frame_data_list, output_path)
+
+        Raises:
+            ValueError: If video cannot be opened
+        """
+        mp_pose = mp.solutions.pose
+        mp_draw = mp.solutions.drawing_utils
+        mp_styles = mp.solutions.drawing_styles
+
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            raise ValueError(f"Could not open video: {video_path}")
+
+        fps = int(cap.get(cv2.CAP_PROP_FPS))
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+        # Determine frame range
+        start_frame = 1
+        end_frame = total_frames
+        if frame_bounds:
+            start_frame, end_frame = frame_bounds
+            start_frame = max(1, start_frame)
+            end_frame = min(total_frames, end_frame)
+
+        if output_path is None:
+            p = Path(video_path)
+            suffix = "_analyzed" if not frame_bounds else "_trimmed"
+            output_path = str(p.parent / f"{p.stem}{suffix}{p.suffix}")
+
+        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+        out = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
+
+        frame_data_list: list[FrameData] = []
+        frame_count = 0
+        prev_hip_y: Optional[float] = None
+        prev_shoulder_y: Optional[float] = None
+
+        # Seek to start frame if trimming
+        if frame_bounds and start_frame > 1:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame - 1)
+            frame_count = start_frame - 1
+
+        with mp_pose.Pose(
+            static_image_mode=False,
+            model_complexity=self.model_complexity,
+            min_detection_confidence=self.min_detection_confidence,
+            min_tracking_confidence=self.min_tracking_confidence
+        ) as pose:
+
+            while cap.isOpened():
+                ret, frame = cap.read()
+                if not ret:
+                    break
+
+                frame_count += 1
+
+                # Stop if past end frame
+                if frame_bounds and frame_count > end_frame:
+                    break
+
+                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                results = pose.process(rgb_frame)
+
+                if results.pose_landmarks:
+                    landmarks = results.pose_landmarks.landmark
+                    hip_pos, shoulder_pos = extract_body_positions(landmarks, mp_pose)
+
+                    hip_velocity = 0.0
+                    shoulder_velocity = 0.0
+                    if prev_hip_y is not None:
+                        hip_velocity = prev_hip_y - hip_pos[1]
+                        shoulder_velocity = prev_shoulder_y - shoulder_pos[1]
+
+                    prev_hip_y = hip_pos[1]
+                    prev_shoulder_y = shoulder_pos[1]
+
+                    frame_data_list.append(FrameData(
+                        frame=frame_count,
+                        hip_x=hip_pos[0],
+                        hip_y=hip_pos[1],
+                        shoulder_x=shoulder_pos[0],
+                        shoulder_y=shoulder_pos[1],
+                        hip_velocity=hip_velocity,
+                        shoulder_velocity=shoulder_velocity
+                    ))
+
                     mp_draw.draw_landmarks(
                         frame,
                         results.pose_landmarks,
@@ -267,7 +379,10 @@ class PoseVideoProcessor:
                 out.write(frame)
 
                 if frame_count % PROGRESS_INTERVAL == 0:
-                    print(f"Processed {frame_count}/{total_frames} frames")
+                    if frame_bounds:
+                        print(f"Processed {frame_count - start_frame + 1}/{end_frame - start_frame + 1} frames")
+                    else:
+                        print(f"Processed {frame_count}/{total_frames} frames")
 
         cap.release()
         out.release()
