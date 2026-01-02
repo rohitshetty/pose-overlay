@@ -47,7 +47,7 @@ Available analyzers:
     print(f"Processing: {args.video}")
 
     processor = PoseVideoProcessor()
-    frame_data, output_path = processor.process(args.video, args.output)
+    frame_data, output_path = processor.process(args.video, args.output, analyzer=args.analyzer)
 
     if args.analyzer:
         analyzer_class = ANALYZERS[args.analyzer]

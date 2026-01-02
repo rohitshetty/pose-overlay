@@ -20,11 +20,17 @@ POSE_MIN_TRACKING_CONFIDENCE = 0.5
 COLOR_HIP = (0, 255, 255)  # Cyan (BGR)
 COLOR_SHOULDER = (255, 0, 255)  # Magenta (BGR)
 COLOR_TORSO_LINE = (255, 255, 255)  # White (BGR)
+COLOR_WARNING = (0, 0, 255)  # Red (BGR)
+COLOR_FRAME_TEXT = (255, 255, 255)  # White (BGR)
 
 MARKER_RADIUS = 12
 LINE_THICKNESS = 3
 ARROW_SCALE = 800
 ARROW_THICKNESS = 3
+
+# Hip shoot detection thresholds (must match analyzers/deadlift.py)
+HIP_SHOOT_VELOCITY_THRESHOLD = 0.02
+HIP_SHOOT_MIN_VELOCITY = 0.01
 
 PROGRESS_INTERVAL = 30
 
@@ -32,6 +38,33 @@ PROGRESS_INTERVAL = 30
 # =============================================================================
 # Drawing Functions
 # =============================================================================
+
+def draw_frame_number(frame, frame_count: int, total_frames: int) -> None:
+    """Draw frame number in top-left corner."""
+    text = f"Frame: {frame_count}/{total_frames}"
+    cv2.putText(
+        frame, text, (10, 30),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.7, COLOR_FRAME_TEXT, 2
+    )
+
+
+def draw_hip_warning_box(frame, hip_pos: tuple, width: int, height: int) -> None:
+    """Draw red bounding box around hips to indicate hip shooting."""
+    hip_x_px = int(hip_pos[0] * width)
+    hip_y_px = int(hip_pos[1] * height)
+
+    box_size = 60
+    x1 = max(0, hip_x_px - box_size)
+    y1 = max(0, hip_y_px - box_size)
+    x2 = min(width, hip_x_px + box_size)
+    y2 = min(height, hip_y_px + box_size)
+
+    cv2.rectangle(frame, (x1, y1), (x2, y2), COLOR_WARNING, 3)
+    cv2.putText(
+        frame, "HIP SHOOT", (x1, y1 - 10),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.6, COLOR_WARNING, 2
+    )
+
 
 def draw_velocity_arrow(
     frame,
@@ -105,6 +138,14 @@ def extract_body_positions(landmarks, mp_pose) -> tuple:
     return (hip_x, hip_y), (shoulder_x, shoulder_y)
 
 
+def is_hip_shooting(hip_velocity: float, shoulder_velocity: float) -> bool:
+    """Check if current velocities indicate hip shooting."""
+    velocity_difference = hip_velocity - shoulder_velocity
+    is_hip_rising = hip_velocity > HIP_SHOOT_MIN_VELOCITY
+    is_significant_difference = velocity_difference > HIP_SHOOT_VELOCITY_THRESHOLD
+    return is_hip_rising and is_significant_difference
+
+
 # =============================================================================
 # Video Processor
 # =============================================================================
@@ -125,7 +166,8 @@ class PoseVideoProcessor:
     def process(
         self,
         video_path: str,
-        output_path: Optional[str] = None
+        output_path: Optional[str] = None,
+        analyzer: Optional[str] = None
     ) -> tuple[list[FrameData], str]:
         """
         Process a video with pose estimation overlay.
@@ -133,6 +175,7 @@ class PoseVideoProcessor:
         Args:
             video_path: Path to input video
             output_path: Path for output (default: <input>_analyzed.mp4)
+            analyzer: Optional analyzer type ("deadlift") for real-time annotations
 
         Returns:
             Tuple of (frame_data_list, output_path)
@@ -176,6 +219,9 @@ class PoseVideoProcessor:
 
                 frame_count += 1
 
+                # Draw frame number
+                draw_frame_number(frame, frame_count, total_frames)
+
                 rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 results = pose.process(rgb_frame)
 
@@ -214,6 +260,10 @@ class PoseVideoProcessor:
                         hip_velocity, shoulder_velocity,
                         width, height
                     )
+
+                    # Draw hip shoot warning if analyzer is deadlift
+                    if analyzer == "deadlift" and is_hip_shooting(hip_velocity, shoulder_velocity):
+                        draw_hip_warning_box(frame, hip_pos, width, height)
 
                 out.write(frame)
 
