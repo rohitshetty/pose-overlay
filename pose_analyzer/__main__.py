@@ -78,7 +78,7 @@ Available analyzers:
             print(f"\nDetected {len(lift_events)} lift(s):")
             for i, event in enumerate(lift_events, 1):
                 duration_sec = event.duration_frames / video_info["fps"]
-                print(f"  Lift {i}: frames {event.start_frame}-{event.end_frame} ({duration_sec:.1f}s)")
+                print(f"  Lift {i}: frames {event.start_frame}-{event.end_frame} ({duration_sec:.1f}s), hip {event.hip_start_y:.2f} -> {event.hip_end_y:.2f}")
 
             bounds = detector.get_trim_bounds(lift_events, video_info["total_frames"])
             trim_duration = (bounds[1] - bounds[0]) / video_info["fps"]

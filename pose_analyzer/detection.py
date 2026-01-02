@@ -11,46 +11,48 @@ class LiftEvent:
     """Detected lift event with frame boundaries."""
     start_frame: int
     end_frame: int
-    peak_velocity_frame: int
+    hip_start_y: float
+    hip_end_y: float
     duration_frames: int
 
 
 class LiftDetector:
     """
-    Detects lift events using stillness → velocity pattern.
+    Detects lift events by tracking hip position changes.
 
     A lift is detected when:
-    1. Near-zero velocity for a stillness period (bracing)
-    2. Followed by sustained upward velocity (the pull)
+    1. Hip is in a low position (bent over, high Y value)
+    2. Hip rises significantly (Y decreases) over a short period
+    3. Hip reaches a high position (standing, low Y value)
     """
 
     def __init__(
         self,
         fps: int = 30,
-        stillness_threshold: float = 0.005,
-        stillness_duration: float = 0.5,
-        velocity_threshold: float = 0.015,
-        velocity_duration: float = 0.8,
-        buffer_before: float = 1.5,
+        bent_threshold: float = 0.45,
+        standing_threshold: float = 0.20,
+        min_rise: float = 0.20,
+        rise_window_sec: float = 3.0,
+        buffer_before: float = 1.0,
         buffer_after: float = 2.0,
     ):
         """
         Initialize detector.
 
         Args:
-            fps: Video frames per second (for duration calculations)
-            stillness_threshold: Max velocity magnitude to count as "still"
-            stillness_duration: Required stillness duration in seconds
-            velocity_threshold: Min velocity to count as "moving up"
-            velocity_duration: Required sustained velocity duration in seconds
-            buffer_before: Seconds to include before detected lift start
-            buffer_after: Seconds to include after detected lift end
+            fps: Video frames per second
+            bent_threshold: Hip Y above this = bent over position
+            standing_threshold: Hip Y below this = standing/lockout
+            min_rise: Minimum hip Y decrease to count as a lift
+            rise_window_sec: Max seconds for the lift to complete
+            buffer_before: Seconds to include before detected lift
+            buffer_after: Seconds to include after detected lift
         """
         self.fps = fps
-        self.stillness_threshold = stillness_threshold
-        self.stillness_frames = int(stillness_duration * fps)
-        self.velocity_threshold = velocity_threshold
-        self.velocity_frames = int(velocity_duration * fps)
+        self.bent_threshold = bent_threshold
+        self.standing_threshold = standing_threshold
+        self.min_rise = min_rise
+        self.rise_window = int(rise_window_sec * fps)
         self.buffer_before = int(buffer_before * fps)
         self.buffer_after = int(buffer_after * fps)
 
@@ -64,119 +66,54 @@ class LiftDetector:
         Returns:
             List of LiftEvent instances
         """
-        if len(frame_data) < self.stillness_frames + self.velocity_frames:
+        if len(frame_data) < 10:
             return []
 
         events = []
         i = 0
 
-        while i < len(frame_data) - self.velocity_frames:
-            # Look for stillness period
-            stillness_start = self._find_stillness(frame_data, i)
-            if stillness_start is None:
+        while i < len(frame_data):
+            # Look for bent-over position (high hip Y)
+            if frame_data[i].hip_y < self.bent_threshold:
                 i += 1
                 continue
 
-            # Look for velocity spike after stillness
-            velocity_start = stillness_start + self.stillness_frames
-            if velocity_start >= len(frame_data):
-                break
+            # Found bent position, now look for significant rise
+            start_idx = i
+            start_y = frame_data[i].hip_y
 
-            velocity_result = self._find_velocity_spike(frame_data, velocity_start)
-            if velocity_result is None:
-                i = stillness_start + 1
-                continue
+            # Search for the end of the lift within the window
+            best_end_idx = None
+            best_rise = 0
 
-            velocity_end, peak_frame = velocity_result
+            for j in range(i + 1, min(i + self.rise_window, len(frame_data))):
+                rise = start_y - frame_data[j].hip_y  # positive = hip moved up
 
-            # Found a lift event
-            events.append(LiftEvent(
-                start_frame=frame_data[stillness_start].frame,
-                end_frame=frame_data[min(velocity_end, len(frame_data) - 1)].frame,
-                peak_velocity_frame=frame_data[peak_frame].frame,
-                duration_frames=velocity_end - stillness_start
-            ))
+                if rise > best_rise:
+                    best_rise = rise
+                    best_end_idx = j
 
-            # Skip past this event
-            i = velocity_end + 1
+                # If we've reached standing position, that's definitely a lift
+                if frame_data[j].hip_y < self.standing_threshold and rise > self.min_rise:
+                    best_end_idx = j
+                    best_rise = rise
+                    break
+
+            if best_rise >= self.min_rise and best_end_idx is not None:
+                # Found a lift
+                events.append(LiftEvent(
+                    start_frame=frame_data[start_idx].frame,
+                    end_frame=frame_data[best_end_idx].frame,
+                    hip_start_y=start_y,
+                    hip_end_y=frame_data[best_end_idx].hip_y,
+                    duration_frames=best_end_idx - start_idx
+                ))
+                # Skip past this lift
+                i = best_end_idx + 1
+            else:
+                i += 1
 
         return events
-
-    def _find_stillness(self, frame_data: list[FrameData], start_idx: int) -> Optional[int]:
-        """Find a stillness period starting at or after start_idx."""
-        for i in range(start_idx, len(frame_data) - self.stillness_frames):
-            if self._is_still_period(frame_data, i):
-                return i
-        return None
-
-    def _is_still_period(self, frame_data: list[FrameData], start_idx: int) -> bool:
-        """Check if frames starting at start_idx represent stillness."""
-        for j in range(self.stillness_frames):
-            idx = start_idx + j
-            if idx >= len(frame_data):
-                return False
-            fd = frame_data[idx]
-            combined_velocity = abs(fd.hip_velocity) + abs(fd.shoulder_velocity)
-            if combined_velocity > self.stillness_threshold:
-                return False
-        return True
-
-    def _find_velocity_spike(
-        self,
-        frame_data: list[FrameData],
-        start_idx: int
-    ) -> Optional[tuple[int, int]]:
-        """
-        Find sustained upward velocity starting near start_idx.
-
-        Returns:
-            Tuple of (end_index, peak_velocity_index) or None
-        """
-        # Allow small gap after stillness for the pull to start
-        search_window = min(self.fps // 2, 15)  # 0.5 sec or 15 frames
-
-        for offset in range(search_window):
-            check_idx = start_idx + offset
-            if check_idx + self.velocity_frames >= len(frame_data):
-                return None
-
-            result = self._check_velocity_period(frame_data, check_idx)
-            if result is not None:
-                return result
-
-        return None
-
-    def _check_velocity_period(
-        self,
-        frame_data: list[FrameData],
-        start_idx: int
-    ) -> Optional[tuple[int, int]]:
-        """Check if there's sustained upward velocity from start_idx."""
-        upward_count = 0
-        peak_velocity = 0
-        peak_idx = start_idx
-        end_idx = start_idx
-
-        for j in range(self.velocity_frames * 2):  # Look for up to 2x duration
-            idx = start_idx + j
-            if idx >= len(frame_data):
-                break
-
-            fd = frame_data[idx]
-            # Both hips and shoulders should be moving up (positive velocity)
-            if fd.hip_velocity > self.velocity_threshold and fd.shoulder_velocity > 0:
-                upward_count += 1
-                end_idx = idx
-                if fd.hip_velocity > peak_velocity:
-                    peak_velocity = fd.hip_velocity
-                    peak_idx = idx
-            elif upward_count > 0 and fd.hip_velocity < 0:
-                # Velocity reversed (lift complete or descent)
-                break
-
-        if upward_count >= self.velocity_frames:
-            return (end_idx, peak_idx)
-        return None
 
     def get_trim_bounds(
         self,
