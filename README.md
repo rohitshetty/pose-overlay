@@ -64,3 +64,4 @@ Detects "hip shooting" - when hips rise faster than shoulders during a deadlift 
 - Works best with side-view videos
 - Single person detection only
 - CPU-based (MediaPipe doesn't use GPU on desktop)
+- **Hip shoot detection is experimental and not accurate** - the deadlift analyzer is a work in progress and should not be relied upon for form feedback. Currently, this tool is most useful for overlaying a stick figure skeleton on videos.
